@@ -115,6 +115,7 @@ static bool apfs_stat_internal(fuse_ino_t ino, struct stat &st)
 
 	if (!rc)
 	{
+		std::cerr << "Unable to read inode " << ino << std::endl;
 		return false;
 	}
 	else
@@ -141,42 +142,46 @@ static bool apfs_stat_internal(fuse_ino_t ino, struct stat &st)
 		{
 			if (rec.bsd_flags & APFS_UF_COMPRESSED) // Compressed
 			{
-				std::vector<uint8_t> data;
-				rc = dir.GetAttribute(data, ino, "com.apple.decmpfs");
-				if (rc)
-				{
-					const CompressionHeader *decmpfs = reinterpret_cast<const CompressionHeader *>(data.data());
-
-					if (IsDecompAlgoSupported(decmpfs->algo))
+				if (rec.internal_flags & INODE_HAS_UNCOMPRESSED_SIZE) {
+					st.st_size = rec.uncompressed_size;
+				} else {
+					std::vector<uint8_t> data;
+					rc = dir.GetAttribute(data, ino, "com.apple.decmpfs");
+					if (rc)
 					{
-						st.st_size = decmpfs->size;
-						// st.st_blocks = data.size() / 512;
-						if (g_debug & Dbg_Cmpfs)
-							std::cout << "Compressed size " << decmpfs->size << " bytes." << std::endl;
-					}
-					else if (IsDecompAlgoInRsrc(decmpfs->algo))
-					{
-						rc = dir.GetAttribute(data, ino, "com.apple.ResourceFork");
+						const CompressionHeader *decmpfs = reinterpret_cast<const CompressionHeader *>(data.data());
 
-						if (!rc)
-							st.st_size = 0;
+						if (IsDecompAlgoSupported(decmpfs->algo))
+						{
+							st.st_size = decmpfs->size;
+							// st.st_blocks = data.size() / 512;
+							if (g_debug & Dbg_Cmpfs)
+								std::cout << "Compressed size " << decmpfs->size << " bytes." << std::endl;
+						}
+						else if (IsDecompAlgoInRsrc(decmpfs->algo))
+						{
+							rc = dir.GetAttribute(data, ino, "com.apple.ResourceFork");
+
+							if (!rc)
+								st.st_size = 0;
+							else
+								// Compressed size
+								st.st_size = data.size();
+						}
 						else
-							// Compressed size
+						{
 							st.st_size = data.size();
+							std::cerr << "Unknown compression algorithm " << decmpfs->algo << std::endl;
+							if (!g_lax)
+								return false;
+						}
 					}
 					else
 					{
-						st.st_size = data.size();
-						std::cerr << "Unknown compression algorithm " << decmpfs->algo << std::endl;
+						std::cerr << "Flag 0x20 set but no com.apple.decmpfs attribute!!!" << std::endl;
 						if (!g_lax)
 							return false;
 					}
-				}
-				else
-				{
-					std::cerr << "Flag 0x20 set but no com.apple.decmpfs attribute!!!" << std::endl;
-					if (!g_lax)
-						return false;
 				}
 			}
 			else if (rec.optional_present_flags & ApfsDir::Inode::INO_HAS_DSTREAM)
@@ -380,7 +385,7 @@ static void apfs_lookup(fuse_req_t req, fuse_ino_t ino, const char *name)
 		rc = apfs_stat_internal(res.file_id, e.attr);
 
 		if (g_debug & Dbg_Info)
-			std::cout << "    apfs_stat_internal => " << (rc ? "OK" : "FAIL") << std::endl;
+			std::cout << "    apfs_stat_internal " << res.file_id << " => " << (rc ? "OK" : "FAIL") << std::endl;
 
 		fuse_reply_entry(req, &e);
 	}
@@ -949,6 +954,10 @@ int main(int argc, char *argv[])
 	delete g_container;
 	g_disk_main->Close();
 	delete g_disk_main;
+	if (g_disk_tier2) {
+		g_disk_tier2->Close();
+		delete g_disk_tier2;
+	}
 
 	return err ? 1 : 0;
 }
